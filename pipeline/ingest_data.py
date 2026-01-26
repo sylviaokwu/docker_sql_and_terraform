@@ -3,33 +3,9 @@
 
 import click
 import pandas as pd
+import pyarrow.parquet as pq
+import fsspec
 from sqlalchemy import create_engine
-from tqdm.auto import tqdm
-
-dtype = {
-    "VendorID": "Int64",
-    "passenger_count": "Int64",
-    "trip_distance": "float64",
-    "RatecodeID": "Int64",
-    "store_and_fwd_flag": "string",
-    "PULocationID": "Int64",
-    "DOLocationID": "Int64",
-    "payment_type": "Int64",
-    "fare_amount": "float64",
-    "extra": "float64",
-    "mta_tax": "float64",
-    "tip_amount": "float64",
-    "tolls_amount": "float64",
-    "improvement_surcharge": "float64",
-    "total_amount": "float64",
-    "congestion_surcharge": "float64"
-}
-
-parse_dates = [
-    "tpep_pickup_datetime",
-    "tpep_dropoff_datetime"
-]
-
 
 @click.command()
 @click.option('--pg-user', default='root', help='PostgreSQL user')
@@ -37,41 +13,43 @@ parse_dates = [
 @click.option('--pg-host', default='localhost', help='PostgreSQL host')
 @click.option('--pg-port', default=5432, type=int, help='PostgreSQL port')
 @click.option('--pg-db', default='ny_taxi', help='PostgreSQL database name')
-@click.option('--year', default=2021, type=int, help='Year of the data')
+@click.option('--year', default=2025, type=int, help='Year of the data')
 @click.option('--month', default=1, type=int, help='Month of the data')
-@click.option('--target-table', default='yellow_taxi_data', help='Target table name')
-@click.option('--chunksize', default=100000, type=int, help='Chunk size for reading CSV')
-def run(pg_user, pg_pass, pg_host, pg_port, pg_db, year, month, target_table, chunksize):
-    """Ingest NYC taxi data into PostgreSQL database."""
-    prefix = 'https://github.com/DataTalksClub/nyc-tlc-data/releases/download/yellow'
-    url = f'{prefix}/yellow_tripdata_{year}-{month:02d}.csv.gz'
+@click.option('--target-table', default='green_taxi_trips', help='Base target table name (month/year will be appended)')
+@click.option('--batch-size', default=100_000, type=int, help='Number of rows per batch for SQL insertion')
+def run(pg_user, pg_pass, pg_host, pg_port, pg_db, year, month, target_table, batch_size):
+    """Ingest NYC taxi PARQUET data into PostgreSQL database in batches."""
 
-    engine = create_engine(f'postgresql://{pg_user}:{pg_pass}@{pg_host}:{pg_port}/{pg_db}')
-
-    df_iter = pd.read_csv(
-        url,
-        dtype=dtype,
-        parse_dates=parse_dates,
-        iterator=True,
-        chunksize=chunksize,
+    # Construct remote Parquet URL
+    url = (
+        f"https://d37ci6vzurychx.cloudfront.net/trip-data/"
+        f"green_tripdata_{year}-{month:02d}.parquet"
     )
 
-    first = True
+    # Build month-year–tagged table name
+    table_name = f"{target_table}_{year}_{month:02d}"
 
-    for df_chunk in tqdm(df_iter):
-        if first:
-            df_chunk.head(0).to_sql(
-                name=target_table,
+    # Create SQLAlchemy engine
+    engine = create_engine(
+        f'postgresql://{pg_user}:{pg_pass}@{pg_host}:{pg_port}/{pg_db}'
+    )
+
+    print(f"Opening remote Parquet file from {url}")
+    with fsspec.open(url, 'rb') as f:
+        table = pq.ParquetFile(f)
+        
+        print(f"Ingesting data into Postgres table: {table_name}")
+        for i, batch in enumerate(table.iter_batches(batch_size=batch_size)):
+            df_batch = batch.to_pandas()
+            df_batch.to_sql(
+                name=table_name,
                 con=engine,
-                if_exists='replace'
+                if_exists='append' if i > 0 else 'replace',
+                index=False
             )
-            first = False
+            print(f"Inserted batch {i+1} with {len(df_batch)} rows")
 
-        df_chunk.to_sql(
-            name=target_table,
-            con=engine,
-            if_exists='append'
-        )
+    print("Ingestion complete ✅")
 
 if __name__ == '__main__':
     run()

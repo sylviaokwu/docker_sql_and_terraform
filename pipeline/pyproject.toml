@@ -14,6 +14,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "aiohttp>=3.13.3",
+    "fsspec>=2026.1.0",
     "jupyter>=1.1.1",
     "pgcli>=4.4.0",
+    "requests>=2.32.5",
 ]
